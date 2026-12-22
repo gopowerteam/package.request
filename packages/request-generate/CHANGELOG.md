@@ -1,5 +1,11 @@
 # @gopowerteam/request-generate
 
+## 0.5.4
+
+### Patch Changes
+
+- 409e6cb: 修复 vite 插件 dev 模式下快照刷新与 `.request` watcher 自触发导致的循环重复生成问题
+
 ## 0.5.3
 
 ### Patch Changes
