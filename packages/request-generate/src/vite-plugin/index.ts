@@ -1,4 +1,5 @@
 import type { PluginOption, ResolvedConfig, ViteDevServer } from 'vite'
+import crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import Handlebars from 'handlebars'
@@ -73,10 +74,114 @@ export default function requestGeneratePlugin(options: PluginOptions): PluginOpt
   let generationPromise: Promise<void> | undefined
   // 当前快照目录(watch 回调据此判断变更文件是否相关)
   let snapshotDirPath = ''
+  // 快照内容哈希基线:区分「插件自身写入」与「外部刷新」,避免自触发循环
+  let snapshotHashes = new Map<string, string>()
+  let generating = false
+  let pendingInvalidate = false
+  let reloadTimer: ReturnType<typeof setTimeout> | undefined
+  let devServer: ViteDevServer | undefined
 
   /** 构建钩子上下文中用到的最小能力面(便于测试注入) */
   interface PluginHookContext {
     addWatchFile: (path: string) => void
+  }
+
+  /** 刷新 .request 快照内容哈希基线 */
+  const refreshSnapshotHashes = () => {
+    snapshotHashes = new Map()
+
+    if (!snapshotDirPath || !fs.existsSync(snapshotDirPath)) {
+      return
+    }
+
+    for (const name of fs.readdirSync(snapshotDirPath)) {
+      if (!isSnapshotFileName(name)) {
+        continue
+      }
+
+      const filePath = path.resolve(snapshotDirPath, name)
+      const hash = getFileHash(filePath)
+      if (hash) {
+        snapshotHashes.set(filePath, hash)
+      }
+    }
+  }
+
+  /** 当前文件路径是否为 .request 下参与自动重载的快照 JSON */
+  const isSnapshotFilePath = (filePath: string): boolean => {
+    if (!snapshotDirPath) {
+      return false
+    }
+
+    const relative = path.relative(snapshotDirPath, path.resolve(filePath))
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative) || relative.includes(path.sep)) {
+      return false
+    }
+
+    return isSnapshotFileName(relative)
+  }
+
+  /** 失效虚拟模块装配并触发浏览器重载 */
+  const invalidateAndReload = async () => {
+    const server = devServer
+    if (!server) {
+      return
+    }
+
+    // 快照变更 → 重置装配结果,虚拟模块下次访问时现场重算
+    generationPromise = undefined
+    generatedCode = ''
+
+    const mod = await server.moduleGraph.getModuleByUrl(MODULE_ID)
+    if (mod) {
+      server.moduleGraph.invalidateModule(mod)
+      server.ws.send({ type: 'full-reload' })
+    }
+  }
+
+  /** 合并同一批外部快照变更,统一触发一次失效与重载 */
+  const scheduleReload = () => {
+    if (reloadTimer || !devServer) {
+      return
+    }
+
+    reloadTimer = setTimeout(() => {
+      reloadTimer = undefined
+
+      if (generating) {
+        pendingInvalidate = true
+        return
+      }
+
+      void invalidateAndReload()
+    }, 50)
+  }
+
+  /** 处理 watcher 文件变更:仅响应外部导致内容哈希变化的快照 JSON */
+  const handleSnapshotChange = (file: string) => {
+    if (!isSnapshotFilePath(file)) {
+      return
+    }
+
+    const absolutePath = path.resolve(file)
+    const currentHash = getFileHash(absolutePath)
+    if (!currentHash) {
+      return
+    }
+
+    if (snapshotHashes.get(absolutePath) === currentHash) {
+      return
+    }
+
+    // 更新基线:同一内容的重复事件不再触发
+    snapshotHashes.set(absolutePath, currentHash)
+
+    if (generating) {
+      pendingInvalidate = true
+      return
+    }
+
+    scheduleReload()
   }
 
   /**
@@ -93,6 +198,7 @@ export default function requestGeneratePlugin(options: PluginOptions): PluginOpt
         options.configFile,
         viteConfig.root,
       )
+      snapshotDirPath = path.resolve(generateOptions.baseDir ?? viteConfig.root, '.request')
 
       // 2. 进程内生成接口文件(替代子进程调用);generate: false 时跳过(交给外部管线)
       if (options.generate !== false) {
@@ -140,10 +246,9 @@ export default function requestGeneratePlugin(options: PluginOptions): PluginOpt
       }
 
       // watch 模式(vite dev / rollup --watch):监听 .request 快照变更,实现「刷新接口 → 自动重载」
-      if (hookContext) {
-        snapshotDirPath = path.resolve(generateOptions.baseDir ?? viteConfig.root, '.request')
-        if (fs.existsSync(snapshotDirPath)) {
-          for (const file of fs.readdirSync(snapshotDirPath)) {
+      if (hookContext && fs.existsSync(snapshotDirPath)) {
+        for (const file of fs.readdirSync(snapshotDirPath)) {
+          if (isSnapshotFileName(file)) {
             hookContext.addWatchFile(path.join(snapshotDirPath, file))
           }
         }
@@ -158,10 +263,29 @@ export default function requestGeneratePlugin(options: PluginOptions): PluginOpt
       console.warn('[request-generate] 接口生成/扫描失败,已降级为空实现:', error)
       generatedCode = generateDegradedTemplate(error)
     }
+    finally {
+      // 无论成功/失败/降级/跳过生成,都刷新当前快照基线;
+      // 插件自身写入产生的事件因哈希一致被忽略
+      refreshSnapshotHashes()
+    }
   }
 
   const ensureGenerated = (hookContext?: PluginHookContext): Promise<void> => {
-    generationPromise ??= doGenerate(hookContext)
+    if (!generationPromise) {
+      generating = true
+      const promise = doGenerate(hookContext)
+      generationPromise = promise
+      promise.finally(() => {
+        generating = false
+
+        if (pendingInvalidate) {
+          pendingInvalidate = false
+          scheduleReload()
+        }
+      }).catch(() => {
+        // 避免 finally 链产生未处理拒绝;原 promise 仍向调用方暴露错误
+      })
+    }
     return generationPromise
   }
 
@@ -175,19 +299,9 @@ export default function requestGeneratePlugin(options: PluginOptions): PluginOpt
       return ensureGenerated(this)
     },
     configureServer(server: ViteDevServer) {
-      server.watcher.on('change', async (file) => {
-        if (!snapshotDirPath || !file.startsWith(snapshotDirPath)) {
-          return
-        }
-
-        // 快照变更 → 重置装配结果,虚拟模块下次访问时现场重算
-        generationPromise = undefined
-        generatedCode = ''
-        const mod = await server.moduleGraph.getModuleByUrl(MODULE_ID)
-        if (mod) {
-          server.moduleGraph.invalidateModule(mod)
-          server.ws.send({ type: 'full-reload' })
-        }
+      devServer = server
+      server.watcher.on('change', (file) => {
+        handleSnapshotChange(file)
       })
     },
     resolveId(id: string) {
@@ -212,6 +326,28 @@ export default function requestGeneratePlugin(options: PluginOptions): PluginOpt
 
       return generatedCode
     },
+  }
+}
+
+/**
+ * 快照目录中参与自动重载的文件名判定:
+ * 仅普通 *.json 快照,排除隐藏文件(.config.json 等)与 *.meta.json
+ */
+function isSnapshotFileName(name: string): boolean {
+  return name.endsWith('.json')
+    && !name.startsWith('.')
+    && !name.endsWith('.meta.json')
+}
+
+/**
+ * 读取文件内容 MD5;文件不存在/不可读时返回 undefined
+ */
+function getFileHash(filePath: string): string | undefined {
+  try {
+    return crypto.createHash('md5').update(fs.readFileSync(filePath)).digest('hex')
+  }
+  catch {
+    return undefined
   }
 }
 

@@ -314,6 +314,28 @@ describe('write-config - 增量规划与账本提交', () => {
       expect(fresh?.configMd5).toBe('fingerprint-2')
     })
   })
+
+  it('commitGenerationConfig 空 entries 不应写入或重写 .config.json', () => {
+    withTempCwd(() => {
+      // 账本不存在时:空 entries 不创建文件
+      commitGenerationConfig(new Map())
+      expect(fs.existsSync('.request/.config.json')).toBe(false)
+
+      // 账本已存在时:空 entries 不重写(保留原 mtime)
+      fs.mkdirSync('.request', { recursive: true })
+      const content = JSON.stringify([
+        { name: 'app', md5: 'x', updatedAt: '2020-01-01T00:00:00.000Z' },
+      ])
+      fs.writeFileSync('.request/.config.json', content)
+      const old = new Date('2020-01-01T00:00:00.000Z')
+      fs.utimesSync('.request/.config.json', old, old)
+
+      commitGenerationConfig(new Map())
+
+      expect(fs.readFileSync('.request/.config.json', 'utf-8')).toBe(content)
+      expect(fs.statSync('.request/.config.json').mtimeMs).toBe(old.getTime())
+    })
+  })
 })
 
 describe('write-config - baseDir 锚定(monorepo 场景)', () => {

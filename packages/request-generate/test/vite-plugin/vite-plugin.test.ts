@@ -1,5 +1,6 @@
-import type { ResolvedConfig } from 'vite'
+import type { ResolvedConfig, ViteDevServer } from 'vite'
 import type { GenerateOptions } from '../../src/types/generate-options'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -38,8 +39,36 @@ function generateOptions(overrides: Partial<GenerateOptions> = {}) {
 interface PluginHooks {
   configResolved: (config: ResolvedConfig) => void
   buildStart: () => Promise<void>
+  configureServer: (server: ViteDevServer) => void
   resolveId: (id: string) => string | undefined | null
   load: (id: string) => Promise<string | undefined | null> | string | undefined | null
+}
+
+function createFakeDevServer() {
+  const watcher = new EventEmitter()
+  const module = { id: 'virtual:request' }
+  const invalidateModule = vi.fn()
+  const send = vi.fn()
+
+  const server = {
+    watcher,
+    moduleGraph: {
+      getModuleByUrl: vi.fn(async () => module),
+      invalidateModule,
+    },
+    ws: { send },
+  } as unknown as ViteDevServer
+
+  return {
+    server,
+    watcher,
+    invalidateModule,
+    send,
+  }
+}
+
+function wait(ms: number) {
+  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 function getHooks(plugin: unknown): PluginHooks {
@@ -495,8 +524,11 @@ describe('vite-plugin requestGeneratePlugin', () => {
     vi.mocked(loadConfigFile).mockResolvedValue(
       generateOptions({ output: 'src/http/services', baseDir: tmpRoot }),
     )
+    writeService(path.join(tmpRoot, 'src/http/services'), 'UserService')
     fs.mkdirSync(path.join(tmpRoot, '.request'), { recursive: true })
     fs.writeFileSync(path.join(tmpRoot, '.request', 'dso-service.json'), '{}')
+    fs.writeFileSync(path.join(tmpRoot, '.request', 'dso-service.meta.json'), '{}')
+    fs.writeFileSync(path.join(tmpRoot, '.request', '.config.json'), '[]')
 
     const watched: string[] = []
     const plugin = requestGeneratePlugin({ alias: '@', dts: true })
@@ -507,6 +539,101 @@ describe('vite-plugin requestGeneratePlugin', () => {
     })
 
     expect(watched).toContain(path.join(tmpRoot, '.request', 'dso-service.json'))
+    expect(watched).not.toContain(path.join(tmpRoot, '.request', 'dso-service.meta.json'))
+    expect(watched).not.toContain(path.join(tmpRoot, '.request', '.config.json'))
+  })
+
+  it('watch 模式:忽略插件自身写入/非快照文件,外部内容变化合并触发一次重载', async () => {
+    vi.mocked(loadConfigFile).mockResolvedValue(
+      generateOptions({ output: 'src/http/services', baseDir: tmpRoot }),
+    )
+    writeService(path.join(tmpRoot, 'src/http/services'), 'UserService')
+    const snapshotDir = path.join(tmpRoot, '.request')
+    fs.mkdirSync(snapshotDir, { recursive: true })
+    const snapshotFile = path.join(snapshotDir, 'dso-service.json')
+    const anotherSnapshot = path.join(snapshotDir, 'mall-service.json')
+    fs.writeFileSync(snapshotFile, '{"v":1}')
+    fs.writeFileSync(anotherSnapshot, '{"v":1}')
+
+    const plugin = requestGeneratePlugin({ alias: '@', dts: true })
+    const hooks = getHooks(plugin)
+    hooks.configResolved(createViteConfig(tmpRoot))
+    await hooks.buildStart.call({
+      addWatchFile: () => {},
+    })
+
+    const { server, watcher, invalidateModule, send } = createFakeDevServer()
+    hooks.configureServer(server)
+
+    // 非快照文件(meta/config)变更:忽略
+    fs.writeFileSync(path.join(snapshotDir, 'dso-service.meta.json'), '{"changed":true}')
+    fs.writeFileSync(path.join(snapshotDir, '.config.json'), '[]')
+    watcher.emit('change', path.join(snapshotDir, 'dso-service.meta.json'))
+    watcher.emit('change', path.join(snapshotDir, '.config.json'))
+
+    // 快照内容未变(同内容重写):哈希一致,忽略
+    fs.writeFileSync(snapshotFile, '{"v":1}')
+    watcher.emit('change', snapshotFile)
+
+    await wait(80)
+    expect(send).not.toHaveBeenCalled()
+    expect(invalidateModule).not.toHaveBeenCalled()
+
+    // 外部修改多个快照内容:合并为一次失效 + full-reload
+    fs.writeFileSync(snapshotFile, '{"v":2}')
+    fs.writeFileSync(anotherSnapshot, '{"v":2}')
+    watcher.emit('change', snapshotFile)
+    watcher.emit('change', anotherSnapshot)
+
+    await wait(80)
+    expect(invalidateModule).toHaveBeenCalledTimes(1)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send).toHaveBeenCalledWith({ type: 'full-reload' })
+  })
+
+  it('watch 模式:生成进行中发生外部变更不并发生成,待当前生成结束后再失效重启', async () => {
+    vi.mocked(loadConfigFile).mockResolvedValue(
+      generateOptions({ output: 'src/http/services', baseDir: tmpRoot }),
+    )
+    writeService(path.join(tmpRoot, 'src/http/services'), 'UserService')
+    const snapshotDir = path.join(tmpRoot, '.request')
+    fs.mkdirSync(snapshotDir, { recursive: true })
+    const snapshotFile = path.join(snapshotDir, 'dso-service.json')
+    fs.writeFileSync(snapshotFile, '{"v":1}')
+
+    const plugin = requestGeneratePlugin({ alias: '@', dts: true })
+    const hooks = getHooks(plugin)
+    hooks.configResolved(createViteConfig(tmpRoot))
+
+    let resolveStartup: (() => void) | undefined
+    vi.mocked(Generate.startup).mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveStartup = resolve
+    }))
+
+    const { server, watcher, send } = createFakeDevServer()
+    hooks.configureServer(server)
+
+    const buildPromise = hooks.buildStart.call({
+      addWatchFile: () => {},
+    })
+    await wait(0)
+
+    // 生成进行中:外部修改快照
+    fs.writeFileSync(snapshotFile, '{"v":2}')
+    watcher.emit('change', snapshotFile)
+    await wait(80)
+
+    // 不应在生成未结束时并发失效/重载
+    expect(send).not.toHaveBeenCalled()
+    expect(vi.mocked(Generate.startup)).toHaveBeenCalledTimes(1)
+
+    resolveStartup?.()
+    await buildPromise
+    await wait(80)
+
+    // 当前生成 settle 后补触发一次失效 + 重载
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(Generate.startup)).toHaveBeenCalledTimes(1)
   })
 
   // ===== #9 回归:分组 Service 不产出顶层扁平再导出 =====

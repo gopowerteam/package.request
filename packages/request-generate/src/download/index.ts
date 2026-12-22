@@ -59,7 +59,28 @@ function readMeta(name: string, baseDir = process.cwd()): DownloadMeta {
 }
 
 function writeMeta(name: string, meta: DownloadMeta, baseDir = process.cwd()): void {
-  fs.writeFileSync(getMetaPath(name, baseDir), JSON.stringify(meta, null, 2))
+  writeFileIfChanged(getMetaPath(name, baseDir), JSON.stringify(meta, null, 2))
+}
+
+function removeMeta(name: string, baseDir = process.cwd()): void {
+  fs.rmSync(getMetaPath(name, baseDir), { force: true })
+}
+
+/**
+ * 内容幂等写入:文件内容未变化时跳过写盘,避免无意义地刷新 mtime 触发文件监听
+ */
+function writeFileIfChanged(filePath: string, content: string): boolean {
+  try {
+    if (fs.readFileSync(filePath, 'utf-8') === content) {
+      return false
+    }
+  }
+  catch {
+    // 文件不存在或不可读 → 全量写入
+  }
+
+  fs.writeFileSync(filePath, content)
+  return true
 }
 
 export class Download {
@@ -136,7 +157,7 @@ export class Download {
     // 故按协议前缀判断而非完整 scheme:// 形式
     if (!option.input.startsWith('http:') && !option.input.startsWith('https:')) {
       const content = fs.readFileSync(option.input, 'utf-8')
-      fs.writeFileSync(specPath, content)
+      writeFileIfChanged(specPath, content)
       return {
         size: Buffer.byteLength(content),
         duration: Date.now() - start,
@@ -171,17 +192,22 @@ export class Download {
     const data = await response.json()
     const content = JSON.stringify(data, null, 2)
 
-    // 写入文件
-    fs.writeFileSync(specPath, content)
+    // 写入文件(内容未变化时跳过写盘)
+    writeFileIfChanged(specPath, content)
 
-    // 持久化 validator 供下次条件请求(ETag 优先,Last-Modified/Date 兜底)
+    // 持久化 validator 供下次条件请求(仅认 ETag / Last-Modified;
+    // Date 每次响应都会变化,不能作为校验器,否则会持续改写 meta)
     const etag = response.headers.get('etag')
-    const lastModified = response.headers.get('last-modified') ?? response.headers.get('date')
+    const lastModified = response.headers.get('last-modified')
     if (etag || lastModified) {
       writeMeta(name, {
         etag: etag ?? undefined,
         lastModified: lastModified ?? undefined,
       }, option.baseDir)
+    }
+    else {
+      // 服务端未提供有效 validator:清理历史 meta,避免继续发送无效条件头
+      removeMeta(name, option.baseDir)
     }
 
     return {

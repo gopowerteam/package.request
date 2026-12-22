@@ -212,6 +212,11 @@ export function commitGenerationConfig(
   baseDir = process.cwd(),
   config: ConfigFileItem[] = readLocalConfig(baseDir),
 ): void {
+  // 无待提交条目时不落盘,避免无意义刷新 .request/.config.json 的 mtime
+  if (entries.size === 0) {
+    return
+  }
+
   entries.forEach((entry, name) => {
     const configItem = config.find(x => x.name === name)
     if (configItem) {
@@ -229,5 +234,11 @@ export function commitGenerationConfig(
     }
   })
 
-  fs.writeFileSync(getConfigFilePath(baseDir), JSON.stringify(config, null, 2))
+  const configPath = getConfigFilePath(baseDir)
+  const content = JSON.stringify(config, null, 2)
+  if (fs.existsSync(configPath) && fs.readFileSync(configPath, 'utf-8') === content) {
+    return
+  }
+
+  fs.writeFileSync(configPath, content)
 }

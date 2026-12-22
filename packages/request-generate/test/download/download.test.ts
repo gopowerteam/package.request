@@ -136,6 +136,52 @@ describe('download.downloadOpenAPIFile - ETag 条件请求', () => {
     expect(fs.existsSync('.request/svc.meta.json')).toBe(false)
   })
 
+  it('响应仅有 Date 无有效 validator 时应删除历史 meta', async () => {
+    const { default: fs } = await import('node:fs')
+
+    fs.writeFileSync('.request/svc.meta.json', JSON.stringify({ lastModified: 'Tue, 22 Dec 2026 03:14:52 GMT' }))
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ openapi: '3.0.0' }), {
+        status: 200,
+        headers: { Date: 'Tue, 22 Dec 2026 05:38:33 GMT' },
+      }),
+    )
+
+    await Download.downloadOpenAPIFile({
+      name: 'svc',
+      application: 'svc',
+      input: 'https://example.com/spec.json',
+      output: '.',
+      exportModels: false,
+    })
+
+    expect(fs.existsSync('.request/svc.meta.json')).toBe(false)
+  })
+
+  it('内容未变化时二次下载不应重写快照文件', async () => {
+    const { default: fs } = await import('node:fs')
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ openapi: '3.0.0' }), { status: 200 }))
+
+    const option = {
+      name: 'svc',
+      application: 'svc',
+      input: 'https://example.com/spec.json',
+      output: '.',
+      exportModels: false,
+    }
+
+    await Download.downloadOpenAPIFile(option)
+    const old = new Date('2020-01-01T00:00:00.000Z')
+    fs.utimesSync('.request/svc.json', old, old)
+
+    await Download.downloadOpenAPIFile(option)
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+    expect(fs.statSync('.request/svc.json').mtimeMs).toBe(old.getTime())
+  })
+
   it('二次调用应发送 If-None-Match,304 时保留本地文件原样并标记 unchanged', async () => {
     const { default: fs } = await import('node:fs')
 
@@ -187,6 +233,18 @@ describe('download.downloadOpenAPIFile - ETag 条件请求', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
     expect(result.unchanged).toBeUndefined()
     expect(fs.readFileSync('.request/svc.json', 'utf-8')).toBe(JSON.stringify({ swagger: '2.0' }))
+
+    // 本地内容未变化时二次同步不应重写快照文件
+    const old = new Date('2020-01-01T00:00:00.000Z')
+    fs.utimesSync('.request/svc.json', old, old)
+    await Download.downloadOpenAPIFile({
+      name: 'svc',
+      application: 'svc',
+      input: 'local-spec.json',
+      output: '.',
+      exportModels: false,
+    })
+    expect(fs.statSync('.request/svc.json').mtimeMs).toBe(old.getTime())
   })
 
   it('meta 残留但 spec 缺失时应剥离条件头强制全量下载', async () => {
