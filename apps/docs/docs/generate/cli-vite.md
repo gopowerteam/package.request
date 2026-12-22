@@ -41,8 +41,8 @@ const options: GenerateOptions = defineConfig({
 })
 
 async function main() {
-  await download(options) // 先下载文档到 .request/(可选,便于离线 / 调试)
-  await generate(options) // 再生成代码
+  await download(options) // 显式预取快照(可选,便于离线 / 调试)
+  await generate(options) // 生成代码(内部会先自动刷新快照,无需手动 download)
 }
 
 main()
@@ -50,7 +50,7 @@ main()
 
 | 函数 | 说明 |
 | --- | --- |
-| `generate(options)` | 解析 OpenAPI 文档并生成 Service / Model |
+| `generate(options)` | 解析 OpenAPI 文档并生成 Service / Model;生成前自动刷新 `.request/` 快照(URL 走条件请求,内容未变时 304 零写入;刷新失败但本地快照存在时告警降级,离线可用) |
 | `download(options)` | 下载各应用的 OpenAPI 文档到 `.request/{name}.json` |
 | `defineConfig(options)` | 配置类型守卫,返回原对象(便于 IDE 提示)|
 
@@ -142,7 +142,7 @@ request({ alias: '@', dir: 'generated', generate: false })
 
 ### 快照热更新
 
-插件会监听 `.request/` 快照文件(vite dev / rollup --watch)。用 `request-download` 刷新接口后,dev server 自动重算 `virtual:request` 并触发页面重载,无需手动重启。
+插件会监听 `.request/` 快照文件(vite dev / rollup --watch)。接口变更时手动运行 `request-download` 刷新快照,dev server 自动重算 `virtual:request` 并触发页面重载,无需手动重启;插件进程内生成(`generate` 未设为 `false`)同样会在启动时自动刷新快照——网络不可达但本地快照存在时告警降级,不阻塞 dev server。
 
 ### 路径解析基准
 

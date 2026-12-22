@@ -4,7 +4,11 @@ import type {
   GenerateApplicationOptions,
   GenerateOptions,
 } from '../types/generate-options'
+import fs from 'node:fs'
+import path from 'node:path'
+import process from 'node:process'
 import { OpenAPIVersion } from '../config/enum.config'
+import { Download } from '../download'
 import { parseV2 } from '../parse/v2'
 import { parseV3 } from '../parse/v3'
 import { clearResults, collectResult, outputSummary, printPhaseBanner, startSpinner, stopSpinner } from '../progress'
@@ -18,6 +22,39 @@ import { writeModels } from './write-models'
 import { writeServices } from './write-services'
 
 type UnknownVersionDocument = OpenAPIV3.Document & OpenAPIV2.Document
+
+/**
+ * 刷新单个应用的接口快照(.request/<name>.json)
+ *
+ * generate 的产物完全来自本地快照;快照停留在旧接口时,生成会静默产出过期模型
+ * (新字段/新模型缺失,表现为字段类型无法识别)。故生成前先对齐快照:
+ * - URL 输入:条件请求(ETag/Last-Modified),内容未变化时 304 零写入
+ * - 本地文件输入:直读复制
+ * 失败降级:本地快照存在 → 告警后基于旧快照继续(离线可用);快照缺失 → 中断并给出明确指引
+ */
+async function refreshSnapshot(option: GenerateApplicationOptions, enabled: boolean): Promise<void> {
+  const name = option.name ?? 'default'
+  try {
+    await Download.downloadOpenAPIFile(option)
+  }
+  catch (error) {
+    const snapshotPath = path.resolve(option.baseDir ?? process.cwd(), '.request', `${name}.json`)
+    const reason = error instanceof Error
+      ? error.message
+      : String(error)
+
+    if (!fs.existsSync(snapshotPath)) {
+      throw new Error(
+        `接口快照刷新失败且本地快照不存在(${snapshotPath}):${reason};请检查网络或先运行 request-download`,
+        { cause: error },
+      )
+    }
+
+    if (enabled) {
+      console.warn(`[request-generate] 接口快照刷新失败,本次生成基于本地快照 ${snapshotPath}:${reason}`)
+    }
+  }
+}
 
 export class Generate {
   public static options: GenerateOptions
@@ -44,8 +81,19 @@ export class Generate {
     }
     // 注册Handlebars模板
     registerHandlebarTemplates()
+    // 刷新接口快照(先于账本判定:快照内容变化自然触发重新生成)
+    const applicationOptions = generateServiceOptions(options)
+    const refreshSettled = await Promise.allSettled(
+      applicationOptions.map(option => refreshSnapshot(option, enabled)),
+    )
+    const refreshFailure = refreshSettled.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    )
+    if (refreshFailure) {
+      throw refreshFailure.reason
+    }
     // 生成服务列表并按账本规划增量(仅规划,账本在全部生成成功后提交)
-    const { entries, pending } = planGeneration(generateServiceOptions(options), options)
+    const { entries, pending } = planGeneration(applicationOptions, options)
 
     const applications: { client: GenerateClient, options: GenerateApplicationOptions }[] = []
 

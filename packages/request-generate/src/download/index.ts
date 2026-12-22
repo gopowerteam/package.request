@@ -126,6 +126,11 @@ export class Download {
     const name = option.name ?? 'default'
     const specPath = path.join(getSnapshotDir(option.baseDir), `${name}.json`)
 
+    // 目录兜底:本方法可能被 generate 快照刷新直接调用(未经 startup 的目录创建)
+    if (!fs.existsSync(getSnapshotDir(option.baseDir))) {
+      fs.mkdirSync(getSnapshotDir(option.baseDir), { recursive: true })
+    }
+
     // 本地文件输入:直读复制,不走网络与条件请求。
     // 注意:input 由 gateway/openapi 拼接并压缩连续斜杠,https:// 会变成 https:/,
     // 故按协议前缀判断而非完整 scheme:// 形式

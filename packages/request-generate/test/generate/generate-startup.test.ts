@@ -4,7 +4,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OpenAPIVersion } from '../../src/config/enum.config'
 import { Generate } from '../../src/generate'
 import { getConfigFingerprint, readLocalConfig } from '../../src/generate/write-config'
@@ -55,6 +55,17 @@ function prepareLocalDocument(name: string, content: unknown) {
 }
 
 describe('generate.startup - 编排流程', () => {
+  beforeEach(() => {
+    // 隔离网络:URL 快照刷新失败后按降级路径走本地快照(以下用例均已准备快照)
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      throw new TypeError('fetch failed(测试环境离线)')
+    }))
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
   it('v2 文档应完成 解析→写入→账本提交 全流程', async () => {
     await withTempCwd(async () => {
       prepareLocalDocument('app', v2Minimal)
